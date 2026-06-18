@@ -1,0 +1,112 @@
+services:
+  # ── Infrastructure ──────────────────────────────────────────────────────
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: analyst
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: analysis_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  # ── Application ─────────────────────────────────────────────────────────
+
+  producer:
+    build:
+      context: .
+      dockerfile: Dockerfile.producer
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC_OUT: raw-text
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    depends_on:
+      - kafka
+      - postgres
+      - redis
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC_IN: raw-text
+      KAFKA_GROUP: sentiment-worker
+      POSTGRES_DSN: "host=postgres port=5432 dbname=analysis_db user=analyst password=password"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_FEED_KEY: "live:feed"
+      STATS_PATH: /app/stats.json
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "8501:8501"
+    environment:
+      POSTGRES_DSN: "host=postgres port=5432 dbname=analysis_db user=analyst password=password"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_FEED_KEY: "live:feed"
+      STATS_PATH: /app/stats.json
+    restart: unless-stopped
+
+  # ── Utility ──────────────────────────────────────────────────────────────
+
+  dump:
+    build:
+      context: .
+      dockerfile: Dockerfile.dump
+    depends_on:
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_FEED_KEY: "live:feed"
+    # Default: tail Redis for 2 minutes then exit.
+    # Override with: docker compose run dump tail --duration 60
+    command: ["tail", "--duration", "120"]
+
+volumes:
+  postgres_data:
+  redis_data:
